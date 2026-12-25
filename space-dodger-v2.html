@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Space Dodger 2.0</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #0d1038; color: #fff;
+    font-family: "Trebuchet MS", system-ui, sans-serif; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #hud { position: fixed; top: env(safe-area-inset-top, 0px); left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 12px 8px; font-size: 14px; white-space: nowrap; font-weight: bold; pointer-events: none; }
+  #mute { pointer-events: auto; font-size: 14px; background: none; color: #fff;
+    border: 2px solid #6f78c9; border-radius: 8px; padding: 6px 10px; }
+  .screen { position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px; padding: 24px;
+    text-align: center; background: rgba(13,16,56,.82); }
+  .hidden { display: none; }
+  h1 { font-size: clamp(40px, 12vw, 72px); font-style: italic; color: #ffd23f;
+    text-shadow: 4px 4px 0 #e0447c; }
+  p { max-width: 32ch; line-height: 1.5; }
+  .play { font: bold 20px "Trebuchet MS", sans-serif; background: #ffd23f; color: #0d1038;
+    border: 0; border-radius: 12px; padding: 14px 36px; box-shadow: 0 5px 0 #e0447c; }
+  button { cursor: pointer; }
+  button:focus-visible { outline: 3px solid #5ee6ff; outline-offset: 4px; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Space Dodger game area"></canvas>
+<div id="hud">
+  <span>Score <span id="score">0</span></span>
+  <span>Best <span id="best">0</span></span>
+  <span id="lives">♥♥♥</span>
+  <span id="level">Level 1</span>
+  <button id="mute">Sound on</button>
+</div>
+<div id="start" class="screen">
+  <h1>Space Dodger 2.0</h1>
+  <p>Dodge the falling asteroids. Drag your finger or mouse, or use the arrow keys or WASD. Grab coins for 50 points. You have 3 lives.</p>
+  <button class="play" id="startBtn">Start game</button>
+</div>
+<div id="over" class="screen hidden">
+  <h1>Game over</h1>
+  <p id="result"></p>
+  <button class="play" id="restartBtn">Restart</button>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const $ = id => document.getElementById(id);
+
+let W, H, ship, rocks = [], stars = [], keys = {}, drag = null;
+let state = 'start', time = 0, spawn = 0, best = 0, last = 0;
+let coins = [], bits = [], lives = 3, level = 1, bonus = 0, got = 0, safe = 0, banner = 0, shake = 0, coinTimer = 2, tilt = 0;
+try { best = Number(localStorage.getItem('dodgerBest')) || 0; } catch (e) {}
+$('best').textContent = best;
+const score = () => Math.floor(time * 10) + bonus;
+function hud() {
+  $('score').textContent = score();
+  $('lives').textContent = '♥'.repeat(lives) + '♡'.repeat(3 - lives);
+  $('level').textContent = 'Level ' + level;
+}
+function burst(x, y, color, n) {
+  while (n--) bits.push({ x, y, color, vx: (Math.random() - .5) * 320, vy: (Math.random() - .5) * 320, life: .7 });
+}
+let audio, muted = false;
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  stars = Array.from({length: 120}, () => ({
+    x: Math.random() * W, y: Math.random() * H, s: Math.random() * 2 + .5
+  }));
+  if (ship) { ship.x = Math.min(ship.x, W - 20); ship.y = H - 90; }
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Sound effects are synthesized, so no audio files are needed
+function tone(from, to, dur, type, vol) {
+  if (muted || !audio) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = type;
+  o.frequency.setValueAtTime(from, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(.001, t + dur);
+  o.connect(g).connect(audio.destination);
+  o.start(t); o.stop(t + dur);
+}
+
+function startGame() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!audio && AC) audio = new AC();
+  if (audio) audio.resume();
+  ship = { x: W / 2, y: H - 90 };
+  rocks = []; keys = {}; drag = null;
+  time = 0; spawn = .6; state = 'play';
+  coins = []; bits = []; lives = 3; level = 1; bonus = got = safe = shake = 0; coinTimer = 2; banner = 1.5;
+  hud();
+  $('start').classList.add('hidden');
+  $('over').classList.add('hidden');
+  document.activeElement.blur();
+  tone(300, 900, .25, 'square', .1);
+}
+
+function endGame() {
+  state = 'over';
+  const final = score();
+  const record = final > best;
+  best = Math.max(best, final);
+  try { localStorage.setItem('dodgerBest', best); } catch (e) {}
+  $('best').textContent = best;
+  $('result').textContent = 'You scored ' + final + ', reached level ' + level + ' and collected ' + got + ' coins.' + (record ? ' New best!' : '');
+  $('over').classList.remove('hidden');
+  tone(220, 30, .6, 'sawtooth', .25);
+}
+
+function addRock() {
+  const r = 14 + Math.random() * 26;
+  rocks.push({
+    x: r + Math.random() * (W - r * 2), y: -r, r,
+    speed: (150 + Math.random() * 100 + (level - 1) * 35 + time) * Math.max(H / 700, .8),
+    drift: (Math.random() - .5) * 50,
+    angle: 0, spin: (Math.random() - .5) * 3,
+    shape: Array.from({length: 9}, () => .75 + Math.random() * .25)
+  });
+}
+
+function update(dt) {
+  for (const s of stars) {
+    s.y += s.s * 30 * dt;
+    if (s.y > H) { s.y = 0; s.x = Math.random() * W; }
+  }
+  for (const b of bits) { b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt; }
+  bits = bits.filter(b => b.life > 0);
+  shake = Math.max(0, shake - dt);
+  if (state !== 'play') return;
+
+  time += dt; safe -= dt; banner -= dt;
+  if (1 + Math.floor(time / 20) > level) {
+    level++; banner = 1.5;
+    tone(500, 1000, .2, 'triangle', .15);
+    setTimeout(() => tone(750, 1500, .25, 'triangle', .15), 180);
+  }
+
+  const dx = (keys.arrowright || keys.d ? 1 : 0) - (keys.arrowleft || keys.a ? 1 : 0);
+  const dy = (keys.arrowdown || keys.s ? 1 : 0) - (keys.arrowup || keys.w ? 1 : 0);
+  ship.x = Math.max(20, Math.min(W - 20, ship.x + dx * 420 * dt));
+  ship.y = Math.max(80, Math.min(H - 40, ship.y + dy * 350 * dt));
+
+  spawn -= dt;
+  if (spawn <= 0) {
+    addRock();
+    spawn = Math.max(.2, .8 - (level - 1) * .1) * Math.max(.5, Math.min(1.6, 500 / W));
+  }
+  coinTimer -= dt;
+  if (coinTimer <= 0) {
+    coins.push({ x: 24 + Math.random() * (W - 48), y: -20 });
+    coinTimer = 1 + Math.random() * 1.5;
+  }
+  for (const c of coins) {
+    c.y += 170 * dt;
+    if (Math.hypot(c.x - ship.x, c.y - ship.y) < 32) {
+      c.taken = true; got++; bonus += 50;
+      burst(c.x, c.y, '#ffd23f', 10);
+      tone(900, 1700, .12, 'square', .08);
+    }
+  }
+  coins = coins.filter(c => !c.taken && c.y < H + 20);
+  for (const r of rocks) {
+    r.y += r.speed * dt; r.x += r.drift * dt; r.angle += r.spin * dt;
+    if (safe <= 0 && Math.hypot(r.x - ship.x, r.y - ship.y) < r.r * .85 + 13) {
+      r.hit = true; lives--; safe = 2; shake = .35;
+      burst(ship.x, ship.y, '#ff7a45', 30);
+      tone(200, 40, .35, 'sawtooth', .25);
+      if (navigator.vibrate) navigator.vibrate(120);
+      if (!lives) { endGame(); break; }
+    }
+  }
+  rocks = rocks.filter(r => !r.hit && r.y < H + r.r);
+  hud();
+}
+
+function poly(points, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  points.forEach(([x, y]) => ctx.lineTo(x, y));
+  ctx.closePath();
+  ctx.fill();
+}
+
+function draw() {
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  const hue = (232 + (level - 1) * 47) % 360;
+  bg.addColorStop(0, `hsl(${hue},60%,13%)`); bg.addColorStop(1, `hsl(${hue + 40},55%,23%)`);
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - .5) * 14, (Math.random() - .5) * 14);
+  ctx.fillStyle = '#cfd6ff';
+  for (const s of stars) ctx.fillRect(s.x, s.y, s.s, s.s);
+
+  for (const r of rocks) {
+    ctx.save();
+    ctx.translate(r.x, r.y); ctx.rotate(r.angle);
+    poly(r.shape.map((m, i) => {
+      const a = i / r.shape.length * Math.PI * 2;
+      return [Math.cos(a) * r.r * m, Math.sin(a) * r.r * m];
+    }), '#a9897a');
+    ctx.fillStyle = '#76584f';
+    ctx.beginPath(); ctx.arc(r.r * .25, -r.r * .2, r.r * .22, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+
+  for (const c of coins) {
+    const w = Math.abs(Math.cos(time * 5 + c.x)) * 11 + 2; // spinning coin
+    ctx.fillStyle = '#c98a10';
+    ctx.beginPath(); ctx.ellipse(c.x + 2, c.y, w, 13, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ffd23f';
+    ctx.beginPath(); ctx.ellipse(c.x, c.y, w, 13, 0, 0, 7); ctx.fill();
+  }
+
+  if (ship && state === 'play' && (safe <= 0 || Math.floor(safe * 10) % 2)) {
+    // bank toward the direction of movement
+    tilt += (Math.max(-1, Math.min(1, (ship.x - (ship.px ?? ship.x)) / 6)) - tilt) * .15;
+    ship.px = ship.x;
+    const l = 1 - tilt * .35, r = 1 + tilt * .35;
+    ctx.save();
+    ctx.translate(ship.x, ship.y); ctx.rotate(tilt * .18);
+    poly([[-7, 17], [0, 28 + Math.random() * 16], [7, 17]], '#ffd23f');
+    poly([[0, -10], [-28 * l, 22], [0, 14]], '#ff6b9d');   // lit wing
+    poly([[0, -10], [28 * r, 22], [0, 14]], '#9c2457');    // shaded wing
+    poly([[0, -30], [-11, 16], [0, 21]], '#ffffff');       // lit hull
+    poly([[0, -30], [11, 16], [0, 21]], '#9aa4d6');        // shaded hull
+    const g = ctx.createRadialGradient(-2, -8, 1, 0, -5, 10);
+    g.addColorStop(0, '#fff'); g.addColorStop(.4, '#5ee6ff'); g.addColorStop(1, '#14508a');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.ellipse(0, -5, 5, 10, 0, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+
+  for (const b of bits) {
+    ctx.globalAlpha = Math.max(0, b.life / .7);
+    ctx.fillStyle = b.color; ctx.fillRect(b.x, b.y, 4, 4);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  if (state === 'play' && banner > 0) {
+    ctx.fillStyle = '#ffd23f'; ctx.textAlign = 'center';
+    ctx.font = 'italic bold 44px Trebuchet MS, sans-serif';
+    ctx.fillText('Level ' + level, W / 2, H * .35);
+  }
+}
+
+// Keyboard
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k.startsWith('arrow')) e.preventDefault();
+  keys[k] = true;
+  if (state !== 'play' && (k === 'enter' || k === ' ') && !e.repeat
+      && e.target.tagName !== 'BUTTON') startGame();
+});
+window.addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+window.addEventListener('blur', () => keys = {});
+
+// Touch and mouse: relative dragging keeps your finger from hiding the ship
+canvas.addEventListener('pointerdown', e => {
+  drag = { x: e.clientX, y: e.clientY };
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', e => {
+  if (!drag || state !== 'play') return;
+  ship.x = Math.max(20, Math.min(W - 20, ship.x + (e.clientX - drag.x) * 1.3));
+  ship.y = Math.max(80, Math.min(H - 40, ship.y + (e.clientY - drag.y) * 1.3));
+  drag = { x: e.clientX, y: e.clientY };
+});
+['pointerup', 'pointercancel'].forEach(n => canvas.addEventListener(n, () => drag = null));
+
+$('startBtn').onclick = startGame;
+$('restartBtn').onclick = startGame;
+$('mute').onclick = e => {
+  muted = !muted;
+  e.target.textContent = muted ? 'Sound off' : 'Sound on';
+  e.target.blur();
+};
+
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, .05); // cap so tab switching can't teleport rocks
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(t => { last = t; loop(t); });
+</script>
+</body>
+</html>
